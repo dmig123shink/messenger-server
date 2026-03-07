@@ -14,22 +14,16 @@ const io = new Server(server, {
 });
 
 app.use(cors());
-app.use((req, res, next) => {
-    console.log('Получен запрос:', req.method, req.url);
-    next();
-});
 app.use(express.json({ limit: '50mb' }));
 
 const DB_FILE = path.join(__dirname, 'database.json');
 
-// Функции для работы с базой данных
 function readDB() {
     try {
         const data = fs.readFileSync(DB_FILE, 'utf8');
         return JSON.parse(data);
     } catch (err) {
-        console.error('Ошибка чтения БД:', err);
-        return { users: [], messages: [] };
+        return { users: [], messages: [], onlineUsers: [] };
     }
 }
 
@@ -41,14 +35,9 @@ function writeDB(data) {
     }
 }
 
-// --- API ROUTES ---
-
-// Регистрация
 app.post('/api/register', async (req, res) => {
     const { username, position, password, inviteCode } = req.body;
-    console.log('Полученные данные:', req.body); // Логирование
     if (inviteCode !== 'COMPANY2024') {
-        console.log('Неверный код:', inviteCode); // Логирование
         return res.status(400).json({ msg: 'Неверный инвайт-код' });
     }
     const db = readDB();
@@ -60,14 +49,15 @@ app.post('/api/register', async (req, res) => {
         id: Date.now().toString(),
         username,
         position,
-        password: hashedPassword
+        password: hashedPassword,
+        avatar: null,
+        darkMode: false
     };
     db.users.push(newUser);
     writeDB(db);
     res.json({ msg: 'User created' });
 });
 
-// Вход
 app.post('/api/login', async (req, res) => {
     const { username, password } = req.body;
     const db = readDB();
@@ -76,16 +66,61 @@ app.post('/api/login', async (req, res) => {
         return res.status(400).json({ msg: 'Неверные данные' });
     }
     const token = jwt.sign({ id: user.id, username: user.username }, 'secretkey123');
-    res.json({ token, user: { id: user.id, username: user.username, position: user.position } });
+    res.json({ token, user: { id: user.id, username: user.username, position: user.position, darkMode: user.darkMode } });
 });
 
-// Получить сообщения
 app.get('/api/messages', (req, res) => {
     const db = readDB();
     res.json(db.messages);
 });
 
-// --- SOCKET.IO ---
+app.get('/api/users', (req, res) => {
+    const db = readDB();
+    res.json(db.users);
+});
+
+app.post('/api/online', (req, res) => {
+    const { userId, isOnline } = req.body;
+    const db = readDB();
+    if (isOnline) {
+        if (!db.onlineUsers.includes(userId)) {
+            db.onlineUsers.push(userId);
+        }
+    } else {
+        db.onlineUsers = db.onlineUsers.filter(id => id !== userId);
+    }
+    writeDB(db);
+    res.json({ success: true });
+});
+
+app.get('/api/online', (req, res) => {
+    const db = readDB();
+    res.json(db.onlineUsers);
+});
+
+app.post('/api/change-password', async (req, res) => {
+    const { userId, oldPassword, newPassword } = req.body;
+    const db = readDB();
+    const user = db.users.find(u => u.id === userId);
+    if (!user || !await bcrypt.compare(oldPassword, user.password)) {
+        return res.status(400).json({ msg: 'Неверный старый пароль' });
+    }
+    user.password = await bcrypt.hash(newPassword, 10);
+    writeDB(db);
+    res.json({ msg: 'Пароль изменен' });
+});
+
+app.post('/api/theme', (req, res) => {
+    const { userId, darkMode } = req.body;
+    const db = readDB();
+    const user = db.users.find(u => u.id === userId);
+    if (user) {
+        user.darkMode = darkMode;
+        writeDB(db);
+    }
+    res.json({ success: true });
+});
+
 io.on('connection', (socket) => {
     console.log('User connected:', socket.id);
 
@@ -96,11 +131,58 @@ io.on('connection', (socket) => {
             sender: { _id: data.senderId, username: data.senderName, position: data.senderPosition },
             content: data.content,
             type: data.type,
-            timestamp: new Date()
+            chatType: data.chatType || 'general',
+            chatId: data.chatId || 'general',
+            recipients: data.recipients || [],
+            timestamp: new Date(),
+            readBy: []
         };
         db.messages.push(newMessage);
         writeDB(db);
         io.emit('receive_message', newMessage);
+    });
+
+    socket.on('mark_read', (data) => {
+        const db = readDB();
+        const message = db.messages.find(m => m._id === data.messageId);
+        if (message && !message.readBy.includes(data.userId)) {
+            message.readBy.push(data.userId);
+            writeDB(db);
+        }
+    });
+
+    socket.on('edit_message', (data) => {
+        const db = readDB();
+        const message = db.messages.find(m => m._id === data.messageId);
+        if (message && message.sender._id === data.userId) {
+            message.content = data.newContent;
+            writeDB(db);
+            io.emit('message_edited', message);
+        }
+    });
+
+    socket.on('delete_message', (data) => {
+        const db = readDB();
+        const messageIndex = db.messages.findIndex(m => m._id === data.messageId);
+        if (messageIndex !== -1) {
+            db.messages.splice(messageIndex, 1);
+            writeDB(db);
+            io.emit('message_deleted', data.messageId);
+        }
+    });
+
+    socket.on('add_reaction', (data) => {
+        const db = readDB();
+        const message = db.messages.find(m => m._id === data.messageId);
+        if (message) {
+            if (!message.reactions) message.reactions = {};
+            if (!message.reactions[data.emoji]) message.reactions[data.emoji] = [];
+            if (!message.reactions[data.emoji].includes(data.userId)) {
+                message.reactions[data.emoji].push(data.userId);
+                writeDB(db);
+                io.emit('reaction_added', { messageId: data.messageId, emoji: data.emoji, userId: data.userId });
+            }
+        }
     });
 
     socket.on('disconnect', () => {
